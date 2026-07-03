@@ -99,6 +99,7 @@ class ModelProvider(str, Enum):
     """Supported model providers."""
     OPENAI = "openai"
     ANTHROPIC = "anthropic"
+    OPENROUTER = "openrouter"
     GOOGLE = "google"
     LOCAL = "local"
     CUSTOM = "custom"
@@ -335,7 +336,7 @@ async def register_model(registration: ModelRegistration):
     }
     
     if registration.api_key:
-        model_data["api_key_hash"] = hash(registration.api_key)
+        model_data["api_key"] = registration.api_key
     
     registered_models[model_id] = model_data
     
@@ -402,6 +403,13 @@ async def submit_evaluation(
             status_code=503,
             detail="Evaluation engine not available (Docker required)"
         )
+
+    model_data = registered_models[request.model_id]
+    supported_providers = {"openai", "anthropic", "openrouter"}
+    if model_data["provider"] not in supported_providers:
+        raise HTTPException(status_code=400, detail=f"Unsupported evaluation provider: {model_data['provider']}")
+    if not model_data.get("api_key"):
+        raise HTTPException(status_code=400, detail="API key required for this provider")
     
     import uuid
     evaluation_id = str(uuid.uuid4())
@@ -432,7 +440,7 @@ async def submit_evaluation(
     }
 
 
-async def run_evaluation_task(evaluation_id: str, request: EvaluationRequest):
+def run_evaluation_task(evaluation_id: str, request: EvaluationRequest):
     """Background task to run evaluation."""
     try:
         running_evaluations[evaluation_id]["status"] = "running"
@@ -443,27 +451,71 @@ async def run_evaluation_task(evaluation_id: str, request: EvaluationRequest):
             model_id=model_data["model_id"],
             name=model_data["name"],
             provider=model_data["provider"],
+            api_endpoint=model_data["api_endpoint"],
+            api_key=model_data.get("api_key"),
             max_context_length=model_data["max_context_length"],
             temperature=model_data["temperature"]
         )
+
+        llm_client = create_llm_client(model_data)
         
         # Get tasks
-        tasks = dataset_loader.get_benchmark_subset(max_tasks=request.max_tasks or 294)
+        if not dataset_loader.is_loaded:
+            dataset_loader.load_from_huggingface()
+
+        filters = request.task_filter or {}
+        tasks = dataset_loader.get_benchmark_subset(
+            max_tasks=request.max_tasks or 294,
+            max_difficulty=filters.get("max_difficulty", 2),
+            max_files_edited=filters.get("max_files_edited", 3),
+            max_fail_to_pass_tests=filters.get("max_fail_to_pass_tests", 50),
+            min_year=filters.get("min_year", 2025),
+        )
         running_evaluations[evaluation_id]["total_tasks"] = len(tasks)
-        import asyncio
-        for i, task in enumerate(tasks[:5]):  # Limited for demo
-            running_evaluations[evaluation_id]["current_task"] = task.instance_id
-            running_evaluations[evaluation_id]["tasks_completed"] = i
-            running_evaluations[evaluation_id]["progress"] = (i / len(tasks)) * 100
-            await asyncio.sleep(1)  # Simulated work
+
+        benchmark = evaluation_engine.run_benchmark(
+            model_config=model_config,
+            llm_client=llm_client,
+            tasks=tasks,
+            num_runs_per_task=request.num_runs,
+        )
+
+        if leaderboard:
+            task_cutoff = max((task.created_at for task in tasks), default=None)
+            leaderboard.add_result(
+                benchmark,
+                model_release_date=model_data.get("release_date"),
+                task_cutoff_date=task_cutoff,
+            )
         
         running_evaluations[evaluation_id]["status"] = "completed"
         running_evaluations[evaluation_id]["progress"] = 100.0
+        running_evaluations[evaluation_id]["current_task"] = None
+        running_evaluations[evaluation_id]["tasks_completed"] = len(tasks)
+        running_evaluations[evaluation_id]["benchmark"] = benchmark
         
     except Exception as e:
         logger.error(f"Evaluation {evaluation_id} failed: {e}")
         running_evaluations[evaluation_id]["status"] = "failed"
         running_evaluations[evaluation_id]["error"] = str(e)
+
+
+def create_llm_client(model_data: dict):
+    provider = model_data["provider"]
+    api_key = model_data.get("api_key")
+    model = model_data["model_identifier"]
+
+    if provider == "openai":
+        from agent_interface import OpenAIClient
+        return OpenAIClient(api_key, model)
+    if provider == "anthropic":
+        from agent_interface import AnthropicClient
+        return AnthropicClient(api_key, model)
+    if provider == "openrouter":
+        from agent_interface import OpenRouterClient
+        return OpenRouterClient(api_key, model)
+
+    raise ValueError(f"Unsupported evaluation provider: {provider}")
 
 
 @app.get("/evaluation/{evaluation_id}", response_model=EvaluationStatusModel, tags=["Evaluation"])
@@ -488,18 +540,19 @@ async def get_evaluation_results(evaluation_id: str):
             detail=f"Evaluation not completed. Current status: {eval_data['status']}"
         )
     
-    # Return results (would be stored from actual evaluation)
+    benchmark = eval_data["benchmark"]
     return {
         "evaluation_id": evaluation_id,
         "model_id": eval_data["model_id"],
         "status": "completed",
         "summary": {
-            "resolved_rate": 0.0,  # Would be actual results
-            "pass_at_5": 0.0,
-            "sem": 0.0
+            "resolved_rate": benchmark.resolved_rate,
+            "pass_at_5": benchmark.pass_at_k_rate,
+            "sem": benchmark.calculate_sem()
         },
-        "tasks_evaluated": eval_data["tasks_completed"],
-        "total_tasks": eval_data["total_tasks"]
+        "tasks_evaluated": benchmark.total_tasks,
+        "total_tasks": eval_data["total_tasks"],
+        "num_runs_per_task": benchmark.num_runs_per_task,
     }
 
 
